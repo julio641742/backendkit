@@ -131,7 +131,8 @@ func NewBinder(opts ...Option) *Binder {
 //
 // fn returns error, answered with 204 when nil, or (T, error), answered with
 // 200 and T as JSON, with 204 for a nil pointer, or with the status a *Result
-// picks (see Created). Returning an error routes it through the same JSON
+// picks (see Created). A *Stream sends raw bytes instead of JSON, such as a
+// file download. Returning an error routes it through the same JSON
 // envelope used for binding failures, so handlers never hand-roll error
 // responses.
 //
@@ -178,6 +179,11 @@ func (b *Binder) Bind(fn any) http.HandlerFunc {
 			result = out[0].Interface()
 		}
 		if err, _ := out[len(out)-1].Interface().(error); err != nil {
+			// A stream returned alongside an error is never sent; close
+			// its body so it does not leak.
+			if s, ok := result.(*Stream); ok && s != nil {
+				s.close()
+			}
 			b.fail(w, r, err)
 			return
 		}

@@ -4,6 +4,8 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -21,10 +23,100 @@ type Result struct {
 // Created answers with 201 and body as JSON.
 func Created(body any) *Result { return &Result{Status: http.StatusCreated, Body: body} }
 
+// Stream sends raw bytes instead of JSON, such as a file download; return it
+// as a *Stream. Body is copied to the client after the handler returns and
+// then closed when it is an io.Closer, so the handler must not close it
+// itself. Status must be a 2xx other than 204, or 0 for 200. ContentType
+// defaults to application/octet-stream. Length sets Content-Length when
+// positive; otherwise the body is sent chunked. Header is added to the
+// response.
+//
+//	obj, err := s3client.GetObject(ctx, in)
+//	if err != nil {
+//		return nil, err
+//	}
+//	return &binder.Stream{
+//		ContentType: aws.ToString(obj.ContentType),
+//		Length:      aws.ToInt64(obj.ContentLength),
+//		Header:      http.Header{"Content-Disposition": {binder.Attachment(name)}},
+//		Body:        obj.Body,
+//	}, nil
+//
+// Once the first byte is sent the status can no longer change, so a read
+// error midway only cuts the response short and is reported like a 5xx.
+type Stream struct {
+	Status      int
+	ContentType string
+	Length      int64
+	Header      http.Header
+	Body        io.Reader
+}
+
+// close closes Body when it is an io.Closer.
+func (s *Stream) close() {
+	if c, ok := s.Body.(io.Closer); ok {
+		_ = c.Close()
+	}
+}
+
+// Attachment returns a Content-Disposition value that makes browsers save the
+// response as filename, encoded per RFC 6266 so any name is safe.
+func Attachment(filename string) string {
+	if v := mime.FormatMediaType("attachment", map[string]string{"filename": filename}); v != "" {
+		return v
+	}
+	return "attachment"
+}
+
+// writeStream sends a *Stream and closes its Body.
+func (b *Binder) writeStream(w http.ResponseWriter, r *http.Request, s *Stream) {
+	defer s.close()
+
+	status := s.Status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	if status < 200 || status > 299 || status == http.StatusNoContent {
+		b.handleError(w, r, fmt.Errorf("binder: stream status %d is not a 2xx that carries a body", status))
+		return
+	}
+	if s.Body == nil {
+		b.handleError(w, r, errors.New("binder: stream has no Body"))
+		return
+	}
+
+	h := w.Header()
+	for k, vs := range s.Header {
+		for _, v := range vs {
+			h.Add(k, v)
+		}
+	}
+	ct := s.ContentType
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	h.Set("Content-Type", ct)
+	h.Set("X-Content-Type-Options", "nosniff")
+	if s.Length > 0 {
+		h.Set("Content-Length", strconv.FormatInt(s.Length, 10))
+	}
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
+	if _, err := io.Copy(w, s.Body); err != nil {
+		b.onError(r, fmt.Errorf("binder: streaming result: %w", err))
+	}
+}
+
 // writeResult sends what the handler returned. The body is marshalled before
 // any header goes out, so an encoding failure still becomes a clean 500 rather
 // than a truncated 2xx.
 func (b *Binder) writeResult(w http.ResponseWriter, r *http.Request, v any) {
+	if s, ok := v.(*Stream); ok && s != nil {
+		b.writeStream(w, r, s)
+		return
+	}
 	status, body := 0, v
 	if res, ok := v.(*Result); ok && res != nil {
 		status, body = res.Status, res.Body

@@ -29,6 +29,11 @@
 // multipart uploads are out of scope; take *http.Request and read them from
 // it in the handler.
 //
+// Responses are JSON, except when a handler returns a *Stream: its Body is
+// copied to the client as is, with the given Content-Type and headers, and
+// closed afterwards. Use it for file downloads and other raw data, and
+// Attachment for a safe Content-Disposition.
+//
 // Bodies are decoded and responses encoded with encoding/json/v2, not v1:
 // member names match case-sensitively, nil slices and maps encode as [] and {}
 // rather than null, and omitempty follows v2's rules. Use `json:",case:ignore"`

@@ -217,6 +217,9 @@ func TestHandlerResultFailures(t *testing.T) {
 		{"unencodable value", make(chan int)},
 		{"non-2xx status", &binder.Result{Status: http.StatusFound}},
 		{"204 with body", &binder.Result{Status: http.StatusNoContent, Body: user{ID: 1}}},
+		{"non-2xx stream", &binder.Stream{Status: http.StatusFound, Body: strings.NewReader("x")}},
+		{"204 stream", &binder.Stream{Status: http.StatusNoContent, Body: strings.NewReader("x")}},
+		{"stream without body", &binder.Stream{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -238,6 +241,174 @@ func TestHandlerResultFailures(t *testing.T) {
 				t.Fatal("failure was not reported")
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Streaming results
+// ---------------------------------------------------------------------------
+
+// trackedBody records whether it was closed and can fail after its data.
+type trackedBody struct {
+	r      io.Reader
+	err    error // returned once r is exhausted, instead of io.EOF
+	closed bool
+}
+
+func (b *trackedBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err == io.EOF && b.err != nil {
+		err = b.err
+	}
+	return n, err
+}
+
+func (b *trackedBody) Close() error { b.closed = true; return nil }
+
+func TestStream(t *testing.T) {
+	body := &trackedBody{r: strings.NewReader("hello")}
+	r := http.NewServeMux()
+	r.HandleFunc("GET /", defaultBinder.Bind(func() (*binder.Stream, error) {
+		return &binder.Stream{
+			Status:      http.StatusPartialContent,
+			ContentType: "text/plain",
+			Length:      5,
+			Header:      http.Header{"Content-Disposition": {binder.Attachment("a.txt")}},
+			Body:        body,
+		}, nil
+	}))
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("status = %d, want 206", rec.Code)
+	}
+	if got := rec.Body.String(); got != "hello" {
+		t.Fatalf("body = %q, want hello", got)
+	}
+	for k, want := range map[string]string{
+		"Content-Type":           "text/plain",
+		"Content-Length":         "5",
+		"Content-Disposition":    `attachment; filename=a.txt`,
+		"X-Content-Type-Options": "nosniff",
+	} {
+		if got := rec.Header().Get(k); got != want {
+			t.Fatalf("%s = %q, want %q", k, got, want)
+		}
+	}
+	if !body.closed {
+		t.Fatal("body was not closed")
+	}
+}
+
+func TestStreamDefaults(t *testing.T) {
+	r := http.NewServeMux()
+	r.HandleFunc("GET /", defaultBinder.Bind(func() (any, error) {
+		return &binder.Stream{Body: strings.NewReader("raw")}, nil
+	}))
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/octet-stream" {
+		t.Fatalf("Content-Type = %q, want application/octet-stream", got)
+	}
+	if got := rec.Header().Get("Content-Length"); got != "" {
+		t.Fatalf("Content-Length = %q, want none", got)
+	}
+	if got := rec.Body.String(); got != "raw" {
+		t.Fatalf("body = %q, want raw", got)
+	}
+}
+
+func TestStreamHead(t *testing.T) {
+	body := &trackedBody{r: strings.NewReader("hello")}
+	r := http.NewServeMux()
+	r.HandleFunc("HEAD /", defaultBinder.Bind(func() (*binder.Stream, error) {
+		return &binder.Stream{Length: 5, Body: body}, nil
+	}))
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest("HEAD", "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("body = %q, want none", rec.Body)
+	}
+	if got := rec.Header().Get("Content-Length"); got != "5" {
+		t.Fatalf("Content-Length = %q, want 5", got)
+	}
+	if !body.closed {
+		t.Fatal("body was not closed")
+	}
+}
+
+func TestStreamClosedOnFailure(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		err    error
+		want   int
+	}{
+		{"handler error", 0, binder.Error(http.StatusNotFound, "", nil), http.StatusNotFound},
+		{"invalid status", http.StatusFound, nil, http.StatusInternalServerError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := &trackedBody{r: strings.NewReader("x")}
+			b := binder.NewBinder(binder.WithErrorHandler(func(*http.Request, error) {}))
+			r := http.NewServeMux()
+			r.HandleFunc("GET /", b.Bind(func() (*binder.Stream, error) {
+				return &binder.Stream{Status: tt.status, Body: body}, tt.err
+			}))
+
+			res := serve(t, r, httptest.NewRequest("GET", "/", nil))
+			wantStatus(t, res, tt.want)
+			if !body.closed {
+				t.Fatal("body was not closed")
+			}
+		})
+	}
+}
+
+func TestStreamReadErrorIsReported(t *testing.T) {
+	readErr := errors.New("connection reset")
+	var reported error
+	b := binder.NewBinder(
+		binder.WithErrorHandler(func(_ *http.Request, err error) { reported = err }),
+	)
+	r := http.NewServeMux()
+	r.HandleFunc("GET /", b.Bind(func() (*binder.Stream, error) {
+		return &binder.Stream{Body: &trackedBody{r: strings.NewReader("part"), err: readErr}}, nil
+	}))
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (already sent)", rec.Code)
+	}
+	if !errors.Is(reported, readErr) {
+		t.Fatalf("reported = %v, want %v", reported, readErr)
+	}
+}
+
+func TestAttachment(t *testing.T) {
+	tests := []struct {
+		name string
+		want string
+	}{
+		{"report.pdf", `attachment; filename=report.pdf`},
+		{"my file.pdf", `attachment; filename="my file.pdf"`},
+		{`say "hi".txt`, `attachment; filename="say \"hi\".txt"`},
+		{"résumé.pdf", `attachment; filename*=utf-8''r%C3%A9sum%C3%A9.pdf`},
+	}
+	for _, tt := range tests {
+		if got := binder.Attachment(tt.name); got != tt.want {
+			t.Errorf("Attachment(%q) = %q, want %q", tt.name, got, tt.want)
+		}
 	}
 }
 
